@@ -251,10 +251,47 @@ def test_compiler_extracts_validates_retries_and_blocks_unsafe_ast(
     assert written == out_path and out_path.exists()
     assert len(requests_seen) == 2
     assert requests_seen[0]["model"] == "qwen3:4b"
-    assert requests_seen[0]["think"] is True
+    assert requests_seen[0]["stream"] is True
+    assert "think" not in requests_seen[0]
     assert requests_seen[0]["options"]["num_ctx"] == 8192
+    assert requests_seen[0]["options"]["num_predict"] == 4096
+    assert requests_seen[0]["options"]["temperature"] == 0.6
+    assert requests_seen[0]["options"]["top_p"] == 0.95
+    assert requests_seen[0]["options"]["top_k"] == 20
     # Retry message feeds validation error back to Ollama.
     assert "eval()" in requests_seen[1]["messages"][-1]["content"]
+
+    # Explicit think=True keeps sampling and NDJSON streaming ignores message.thinking.
+    think_requests: list[dict[str, Any]] = []
+
+    def streaming_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        think_requests.append(body)
+        half = len(valid_macro) // 2
+        lines = [
+            json.dumps({"message": {"thinking": "internal reasoning", "content": ""}, "done": False}),
+            json.dumps({"message": {"content": valid_macro[:half]}, "done": False}),
+            json.dumps({"message": {"content": valid_macro[half:]}, "done": False}),
+            json.dumps({"message": {"content": ""}, "done": True}),
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/x-ndjson"},
+            content=("\n".join(lines) + "\n").encode("utf-8"),
+        )
+
+    streamed = compile_macro_source(
+        aligned,
+        think=True,
+        transport=httpx.MockTransport(streaming_handler),
+    )
+    assert "def run_macro" in streamed
+    assert "internal reasoning" not in streamed
+    assert think_requests[0]["think"] is True
+    assert think_requests[0]["options"]["temperature"] == 0.6
+    assert think_requests[0]["options"]["top_p"] == 0.95
+    assert think_requests[0]["options"]["top_k"] == 20
+    assert think_requests[0]["options"]["num_predict"] == 4096
 
     # If both attempts are invalid, raises CompilerError.
     def always_bad(_request: httpx.Request) -> httpx.Response:
@@ -343,9 +380,15 @@ def test_self_healing_full_lifecycle(tmp_path: Path) -> None:
     def mock_ollama_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         healer_requests.append(body)
-        assert body["think"] is False
+        assert body["model"] == "qwen3:4b"
+        assert body["stream"] is True
+        assert "think" not in body
         assert body["format"] == "json"
         assert body["options"]["num_ctx"] == 8192
+        assert body["options"]["num_predict"] == 1024
+        assert body["options"]["temperature"] == 0.6
+        assert body["options"]["top_p"] == 0.95
+        assert body["options"]["top_k"] == 20
         user_data = json.loads(body["messages"][-1]["content"])
         dom = user_data["visible_elements"]
         # Pick the redesigned submit button from pruned DOM.
@@ -463,10 +506,15 @@ def test_cli_compile_and_run_help() -> None:
 
 @pytest.mark.live
 def test_live_ollama_compiles_dynamic_date_intent() -> None:
+    import time
+
     aligned = align_trace_and_transcript(
         _make_sample_trace(),
         [TranscriptSegment(start=3.2, end=4.8, text="enter today's date")],
     )
+    t0 = time.perf_counter()
     code = compile_macro_source(aligned)
+    elapsed = time.perf_counter() - t0
+    print(f"\n[LIVE OLLAMA] elapsed={elapsed:.2f}s\n--- GENERATED MACRO ---\n{code}--- END MACRO ---")
     validate_generated_macro(code, require_entrypoint=True)
     assert "today" in code or "datetime" in code

@@ -10,11 +10,20 @@ from typing import Any
 import httpx
 from playwright.sync_api import Page
 
-from whispermacro.compiler import DEFAULT_MODEL, DEFAULT_NUM_CTX, DEFAULT_OLLAMA_URL
+from whispermacro.compiler import (
+    CompilerError,
+    DEFAULT_MODEL,
+    DEFAULT_NUM_CTX,
+    DEFAULT_OLLAMA_URL,
+    _post_ollama_chat,
+)
 from whispermacro.schema import _atomic_write_text
 
-DEFAULT_HEAL_TIMEOUT = 30.0
-DEFAULT_HEAL_TEMPERATURE = 0.0
+DEFAULT_HEAL_TIMEOUT = 90.0
+DEFAULT_HEAL_TEMPERATURE = 0.6
+DEFAULT_HEAL_TOP_P = 0.95
+DEFAULT_HEAL_TOP_K = 20
+DEFAULT_HEAL_NUM_PREDICT = 1024
 DEFAULT_MAX_DOM_ELEMENTS = 120
 MAX_SELECTOR_LENGTH = 512
 
@@ -235,13 +244,30 @@ def heal_selector(
     pruned_dom: list[dict[str, Any]],
     model: str = DEFAULT_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    think: bool | None = None,
     num_ctx: int = DEFAULT_NUM_CTX,
+    num_predict: int = DEFAULT_HEAL_NUM_PREDICT,
     temperature: float = DEFAULT_HEAL_TEMPERATURE,
+    top_p: float = DEFAULT_HEAL_TOP_P,
+    top_k: int = DEFAULT_HEAL_TOP_K,
     timeout: float = DEFAULT_HEAL_TIMEOUT,
     client: httpx.Client | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> str:
-    """Ask local Ollama (think=False, format=json) for a replacement Playwright selector."""
+    """Ask local Ollama (streaming, format=json) for a replacement Playwright selector.
+
+    Omits ``"think"`` from the payload unless explicitly set to ``True`` or ``False``.
+    Uses Qwen3-Thinking recommended sampling (``temperature=0.6``, ``top_p=0.95``,
+    ``top_k=20``, ``num_predict=1024``, ``num_ctx=8192``).
+    """
+    options: dict[str, Any] = {
+        "num_ctx": num_ctx,
+        "num_predict": num_predict,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+    }
+
     user_payload = json.dumps(
         {
             "action_kind": action_kind,
@@ -253,35 +279,27 @@ def heal_selector(
     )
     request_body: dict[str, Any] = {
         "model": model,
-        "stream": False,
-        "think": False,
+        "stream": True,
         "format": "json",
-        "options": {"num_ctx": num_ctx, "temperature": temperature},
+        "options": options,
         "messages": [
             {"role": "system", "content": _HEALER_SYSTEM_PROMPT},
             {"role": "user", "content": user_payload},
         ],
     }
+    if think is not None:
+        request_body["think"] = think
 
-    endpoint = f"{ollama_url.rstrip('/')}/api/chat"
-    owns_client = client is None
-    http_client = client or httpx.Client(transport=transport, timeout=timeout)
     try:
-        response = http_client.post(endpoint, json=request_body, timeout=timeout)
-        response.raise_for_status()
-        body = response.json()
-    except httpx.HTTPError as exc:
-        raise HealError(f"Ollama healer request failed ({endpoint}): {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise HealError(f"Ollama healer returned invalid JSON envelope: {exc}") from exc
-    finally:
-        if owns_client:
-            http_client.close()
-
-    message = body.get("message") if isinstance(body, dict) else None
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str):
-        raise HealError("Ollama healer response missing 'message.content' string.")
+        content = _post_ollama_chat(
+            ollama_url=ollama_url,
+            payload=request_body,
+            timeout=timeout,
+            client=client,
+            transport=transport,
+        )
+    except CompilerError as exc:
+        raise HealError(str(exc)) from exc
     return parse_healer_json(content)
 
 
@@ -293,6 +311,7 @@ class SelectorHealer:
         *,
         model: str = DEFAULT_MODEL,
         ollama_url: str = DEFAULT_OLLAMA_URL,
+        think: bool | None = None,
         timeout: float = DEFAULT_HEAL_TIMEOUT,
         max_dom_elements: int = DEFAULT_MAX_DOM_ELEMENTS,
         client: httpx.Client | None = None,
@@ -300,6 +319,7 @@ class SelectorHealer:
     ) -> None:
         self.model = model
         self.ollama_url = ollama_url
+        self.think = think
         self.timeout = timeout
         self.max_dom_elements = max_dom_elements
         self.client = client
@@ -322,6 +342,7 @@ class SelectorHealer:
             pruned_dom=pruned,
             model=self.model,
             ollama_url=self.ollama_url,
+            think=self.think,
             timeout=self.timeout,
             client=self.client,
             transport=self.transport,

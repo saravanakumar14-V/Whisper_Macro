@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,14 @@ from whispermacro.schema import _atomic_write_text
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen3:4b"
 DEFAULT_NUM_CTX = 8192
-DEFAULT_COMPILE_TIMEOUT = 120.0
-DEFAULT_COMPILE_TEMPERATURE = 0.1
+DEFAULT_NUM_PREDICT = 4096
+DEFAULT_COMPILE_TIMEOUT = 180.0
+DEFAULT_COMPILE_TEMPERATURE = 0.6
+DEFAULT_COMPILE_TOP_P = 0.95
+DEFAULT_COMPILE_TOP_K = 20
+DEFAULT_THINK_TEMPERATURE = 0.6
+DEFAULT_THINK_TOP_P = 0.95
+DEFAULT_THINK: bool | None = None
 
 ALLOWED_IMPORTS: frozenset[str] = frozenset(
     {"whispermacro", "os", "datetime", "pathlib", "re", "time", "json", "math"}
@@ -31,29 +38,61 @@ _FENCED_PY_RE = re.compile(
 )
 
 _SYSTEM_PROMPT = """You are WhisperMacro's local workflow compiler.
-Convert the recorded browser trace and spoken narration into a clean, standalone Python macro module.
+Convert the aligned browser trace JSON into a standalone Python macro module.
 
-Output ONLY Python code (no prose outside code fences).
+CRITICAL OUTPUT FORMAT:
+Start your very first character with ```python and end with ```.
+Do NOT write any explanation, analysis, summary, or prose before or after the code block.
 
 Strict rules:
 1. Define `def run_macro(wm: MacroRuntime) -> None:` containing every step in order.
 2. Allowed imports ONLY: `whispermacro`, `os`, `datetime`, `pathlib`, `re`, `time`, `json`, `math`.
-   Import `MacroRuntime` (and `run_macro_cli`) from `whispermacro.runtime`.
-3. Include a standalone entrypoint:
-   ```python
+   Import `MacroRuntime, run_macro_cli` from `whispermacro.runtime`.
+3. End with:
    if __name__ == "__main__":
        run_macro_cli(run_macro, __file__)
-   ```
-4. Every browser interaction MUST call `wm` with explicit keyword arguments `step_id`, `selector` (when applicable), and `intent`:
+4. Every browser interaction calls `wm` with explicit keyword arguments `step_id`, `selector` (when applicable), and `intent`:
    - `wm.navigate(url="...", step_id="step_1")`
    - `wm.fill(selector="...", value=..., intent="...", step_id="step_2")`
    - `wm.click(selector="...", intent="...", step_id="step_3")`
    - `wm.select_or_change(selector="...", value=..., intent="...", step_id="step_4")`
    - `wm.keypress(key="...", intent="...", step_id="step_5")`
-5. Always prefer the first selector candidate from `event.selector_candidates`.
-6. Follow spoken narration intent dynamically when applicable (for example, "type today's date" -> `date.today().isoformat()` instead of hardcoding a date string).
-7. For any event whose value is `"[REDACTED]"`, NEVER hardcode a secret. Use `os.environ["WM_SECRET_<STEP_ID_UPPER>"]` (for example, `step_2` -> `os.environ["WM_SECRET_STEP_2"]`).
-8. Never use `eval`, `exec`, `compile`, `__import__`, `os.system`, or `subprocess`."""
+5. Use the first entry of `event.selector_candidates` as `selector`.
+6. Each `event.value` is only a sample captured during the demo. Whenever `narration` requests a dynamic value (e.g. "today's date"), replace the sample string with Python code (e.g. `date.today().isoformat()`).
+7. For any event whose value is `"[REDACTED]"`, NEVER hardcode a secret; use `os.environ["WM_SECRET_<STEP_ID_UPPER>"]` (e.g. `step_3` -> `os.environ["WM_SECRET_STEP_3"]`).
+8. Never use `eval`, `exec`, `compile`, `__import__`, `os.system`, or `subprocess`.
+
+Example output:
+```python
+import os
+from datetime import date
+from whispermacro.runtime import MacroRuntime, run_macro_cli
+
+
+def run_macro(wm: MacroRuntime) -> None:
+    wm.navigate(url="https://example.local/", step_id="step_1")
+    wm.fill(
+        selector='[data-testid="date"]',
+        value=date.today().isoformat(),
+        intent="enter today's date",
+        step_id="step_2",
+    )
+    wm.fill(
+        selector='[data-testid="pw"]',
+        value=os.environ["WM_SECRET_STEP_3"],
+        intent="enter password",
+        step_id="step_3",
+    )
+    wm.click(
+        selector='[data-testid="submit"]',
+        intent="submit form",
+        step_id="step_4",
+    )
+
+
+if __name__ == "__main__":
+    run_macro_cli(run_macro, __file__)
+```"""
 
 
 class MacroValidationError(ValueError):
@@ -182,25 +221,69 @@ def _post_ollama_chat(
     transport: httpx.BaseTransport | None = None,
 ) -> str:
     endpoint = f"{ollama_url.rstrip('/')}/api/chat"
+    timeout_cfg = httpx.Timeout(
+        connect=10.0,
+        read=min(60.0, timeout),
+        write=30.0,
+        pool=10.0,
+    )
+    deadline = time.monotonic() + timeout
     owns_client = client is None
-    http_client = client or httpx.Client(transport=transport, timeout=timeout)
+    http_client = client or httpx.Client(transport=transport, timeout=timeout_cfg)
+    content_parts: list[str] = []
+    saw_stream_chunk = False
+    raw_lines: list[str] = []
     try:
-        response = http_client.post(endpoint, json=payload, timeout=timeout)
-        response.raise_for_status()
-        body = response.json()
+        with http_client.stream(
+            "POST", endpoint, json=payload, timeout=timeout_cfg
+        ) as response:
+            response.raise_for_status()
+            for line in response.iter_lines():
+                if time.monotonic() > deadline:
+                    raise CompilerError(
+                        f"Ollama request timed out after {timeout:.1f}s ({endpoint})."
+                    )
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                raw_lines.append(stripped)
+                try:
+                    chunk = json.loads(stripped)
+                except json.JSONDecodeError:
+                    # Might be a pretty-printed single JSON mock response.
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                if "error" in chunk:
+                    raise CompilerError(f"Ollama returned error: {chunk['error']}")
+                message = chunk.get("message")
+                if isinstance(message, dict) and isinstance(message.get("content"), str):
+                    content_parts.append(message["content"])
+                    saw_stream_chunk = True
+                if chunk.get("done") is True:
+                    saw_stream_chunk = True
+                    break
     except httpx.HTTPError as exc:
         raise CompilerError(f"Ollama request failed ({endpoint}): {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise CompilerError(f"Ollama returned invalid JSON: {exc}") from exc
     finally:
         if owns_client:
             http_client.close()
 
-    message = body.get("message") if isinstance(body, dict) else None
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str):
-        raise CompilerError("Ollama response missing string field 'message.content'.")
-    return content
+    if saw_stream_chunk:
+        return "".join(content_parts)
+
+    # Fallback for non-streaming single JSON payloads from mocks or older endpoints.
+    if raw_lines:
+        try:
+            body = json.loads("\n".join(raw_lines))
+        except json.JSONDecodeError as exc:
+            raise CompilerError(f"Ollama returned invalid JSON: {exc}") from exc
+        message = body.get("message") if isinstance(body, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            return content
+
+    raise CompilerError("Ollama response missing string field 'message.content'.")
 
 
 def compile_macro_source(
@@ -208,14 +291,32 @@ def compile_macro_source(
     *,
     model: str = DEFAULT_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    think: bool | None = DEFAULT_THINK,
     num_ctx: int = DEFAULT_NUM_CTX,
+    num_predict: int = DEFAULT_NUM_PREDICT,
     temperature: float = DEFAULT_COMPILE_TEMPERATURE,
+    top_p: float = DEFAULT_COMPILE_TOP_P,
+    top_k: int = DEFAULT_COMPILE_TOP_K,
     timeout: float = DEFAULT_COMPILE_TIMEOUT,
     max_retries: int = 1,
     client: httpx.Client | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> str:
-    """Call Ollama with think=True to compile an AlignedTrace into validated Python."""
+    """Call local Ollama (streaming) to compile an AlignedTrace into validated Python.
+
+    Omits ``"think"`` from the payload unless explicitly set to ``True`` or ``False``
+    so thinking-only models like ``qwen3:4b`` separate reasoning into ``message.thinking``.
+    Uses Qwen3-Thinking recommended sampling (``temperature=0.6``, ``top_p=0.95``,
+    ``top_k=20``, ``num_predict=4096``, ``num_ctx=8192``).
+    """
+    options: dict[str, Any] = {
+        "num_ctx": num_ctx,
+        "num_predict": num_predict,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+    }
+
     messages: list[dict[str, str]] = [
         {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user", "content": _build_user_prompt(aligned)},
@@ -226,11 +327,12 @@ def compile_macro_source(
     for attempt in range(attempts):
         payload: dict[str, Any] = {
             "model": model,
-            "stream": False,
-            "think": True,
-            "options": {"num_ctx": num_ctx, "temperature": temperature},
+            "stream": True,
+            "options": options,
             "messages": messages,
         }
+        if think is not None:
+            payload["think"] = think
         raw_content = _post_ollama_chat(
             ollama_url=ollama_url,
             payload=payload,

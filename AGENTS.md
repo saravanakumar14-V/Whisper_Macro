@@ -7,9 +7,9 @@ Pipeline: Record browser/OS actions + voice narration -> transcribe locally -> c
 ## Hardware & Local-Only Constraints
 - Zero paid APIs or external cloud LLM calls.
 - Target GPU budget: 6 GB VRAM / 16 GB RAM.
-- Default Ollama model: `qwen3:4b` with `num_ctx: 8192`.
-  - Compiler stage: `think: true` (accurate code generation from voice intent).
-  - Self-healer stage: `think: false` (fast selector recovery).
+- Default Ollama model: `qwen3:4b-instruct` with `num_ctx: 8192`.
+  - Omit `"think"` from Ollama payloads unless explicitly set (`think=True`/`think=False`) so non-thinking instruct models answer directly and thinking-only models (`qwen3:4b`) keep reasoning separated in `message.thinking`.
+  - When `think=True`, default sampling to `temperature: 0.6`, `top_p: 0.95`. Otherwise use `temperature: 0.1` (`num_predict: 2048`) for compilation and `temperature: 0.0` (`num_predict: 256`) for selector healing.
 - Strict VRAM lifecycle: never keep `faster-whisper` loaded in VRAM while calling Ollama. Unload Whisper (`del model; gc.collect()`) before any LLM request.
 
 ## Security & Safety Invariants

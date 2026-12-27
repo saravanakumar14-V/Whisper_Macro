@@ -92,6 +92,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OLLAMA_URL,
         help=f"Local Ollama base URL (default: {DEFAULT_OLLAMA_URL}).",
     )
+    compile_parser.add_argument(
+        "--think",
+        action="store_true",
+        default=None,
+        help="Explicitly enable Ollama thinking mode (omitted by default; sets temperature=0.6, top_p=0.95).",
+    )
 
     run_parser = subparsers.add_parser(
         "run",
@@ -189,6 +195,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         macro_path,
         model=args.model,
         ollama_url=args.ollama_url,
+        think=args.think,
     )
     print(
         f"Compiled {len(aligned.steps)} step(s) "
