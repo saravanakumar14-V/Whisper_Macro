@@ -180,7 +180,22 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     trace = load_trace_json(trace_path)
 
     segments: list[TranscriptSegment] = []
-    if not args.no_audio and audio_path.exists():
+    if args.no_audio or not audio_path.exists():
+        print("[1/3] Skipping audio transcription.", flush=True)
+    elif transcript_path.exists() and not args.force_transcribe:
+        print(f"[1/3] Using cached transcript.json ({transcript_path})...", flush=True)
+        segments = transcribe_audio(
+            audio_path,
+            cache_path=transcript_path,
+            model_name=args.whisper_model,
+            device=args.whisper_device,
+            force=False,
+        )
+    else:
+        print(
+            f"[1/3] Transcribing audio with {args.whisper_model} ({args.whisper_device})...",
+            flush=True,
+        )
         segments = transcribe_audio(
             audio_path,
             cache_path=transcript_path,
@@ -189,7 +204,12 @@ def _cmd_compile(args: argparse.Namespace) -> int:
             force=args.force_transcribe,
         )
 
+    print(
+        f"[2/3] Aligning {len(trace.events)} events with {len(segments)} transcript segments...",
+        flush=True,
+    )
     aligned = align_trace_and_transcript(trace, segments)
+    print(f"[3/3] Compiling macro with {args.model}...", flush=True)
     compiled_path = compile_macro(
         aligned,
         macro_path,

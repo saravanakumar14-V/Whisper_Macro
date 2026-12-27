@@ -111,7 +111,7 @@ def test_transcriber_caches_and_cleans_up_model(tmp_path: Path) -> None:
         model_factory=_FakeModel,
     )
     assert len(calls) == 1
-    assert calls[0] == ("small.en", "cpu", "int8")
+    assert calls[0] == ("tiny.en", "cpu", "int8")
     assert len(segments) == 1
     assert segments[0].text == "enter today's date"
     assert cache_path.exists()
@@ -175,6 +175,62 @@ def test_aligner_merges_audio_offset_and_narration() -> None:
     aligned_fallback = align_trace_and_transcript(no_audio_trace, segments)
     assert aligned_fallback.anchor_ts == 100.0
     assert aligned_fallback.steps[0].event_offset_sec == pytest.approx(10.0)
+
+
+def test_aligner_coalesces_consecutive_fills_same_selector() -> None:
+    trace = Trace(
+        name="typing-burst",
+        start_url="https://portal.local/",
+        started_at=100.0,
+        audio_started_at=100.0,
+        events=[
+            TraceEvent(
+                ts=102.0,
+                kind="fill",
+                url="https://portal.local/",
+                selector_candidates=['[data-testid="name-input"]', "#full-name"],
+                element_text="",
+                value="Sar",
+            ),
+            TraceEvent(
+                ts=103.0,
+                kind="fill",
+                url="https://portal.local/",
+                selector_candidates=['[data-testid="name-input"]', "#full-name"],
+                element_text="",
+                value="Sara",
+            ),
+            TraceEvent(
+                ts=105.0,
+                kind="fill",
+                url="https://portal.local/",
+                selector_candidates=['[data-testid="name-input"]', "#full-name"],
+                element_text="",
+                value="Saravana",
+            ),
+            TraceEvent(
+                ts=106.0,
+                kind="fill",
+                url="https://portal.local/",
+                selector_candidates=['[data-testid="email-input"]'],
+                element_text="",
+                value="s@example.local",
+            ),
+        ],
+    )
+    segments = [
+        TranscriptSegment(start=1.0, end=2.2, text="type customer name"),
+        TranscriptSegment(start=5.5, end=6.5, text="then email"),
+    ]
+    aligned = align_trace_and_transcript(trace, segments)
+    assert len(aligned.steps) == 2
+    assert aligned.steps[0].event.value == "Saravana"
+    assert "type customer name" in aligned.steps[0].narration
+    assert aligned.steps[1].event.value == "s@example.local"
+
+    # Opt-out preserves raw events.
+    raw_aligned = align_trace_and_transcript(trace, segments, coalesce_fills=False)
+    assert len(raw_aligned.steps) == 4
 
 
 def test_compiler_extracts_validates_retries_and_blocks_unsafe_ast(

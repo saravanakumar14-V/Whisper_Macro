@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 from whispermacro.schema import _atomic_write_text
 
 TRANSCRIPT_SCHEMA_VERSION = 1
-DEFAULT_WHISPER_MODEL = "small.en"
+DEFAULT_WHISPER_MODEL = "tiny.en"
 DEFAULT_WHISPER_DEVICE = "cpu"
 DEFAULT_WHISPER_COMPUTE_TYPE = "int8"
 
@@ -93,6 +94,9 @@ def load_transcript_json(path: Path | str) -> list[TranscriptSegment]:
 def _default_model_factory(
     model_name: str, *, device: str, compute_type: str
 ) -> Any:
+    # Avoid Hugging Face symlink warnings and Xet download stalls on Windows.
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     from faster_whisper import WhisperModel
 
     return WhisperModel(model_name, device=device, compute_type=compute_type)

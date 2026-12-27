@@ -56,12 +56,33 @@ class AlignedTrace:
         }
 
 
+def _coalesce_consecutive_fills(events: Sequence[TraceEvent]) -> list[tuple[TraceEvent, float]]:
+    """Collapse consecutive `fill` events on the same (url, primary selector).
+
+    Returns `(final_event, burst_start_ts)` pairs so narration spanning the
+    entire typing burst is preserved while intermediate debounce frames like
+    `"Sar"` -> `"Sara"` -> `"Saravana"` become a single clean `fill` step.
+    """
+    coalesced: list[tuple[TraceEvent, float]] = []
+    for event in events:
+        if coalesced and event.kind == "fill" and coalesced[-1][0].kind == "fill":
+            prev_event, burst_start_ts = coalesced[-1]
+            prev_sel = prev_event.selector_candidates[0] if prev_event.selector_candidates else ""
+            curr_sel = event.selector_candidates[0] if event.selector_candidates else ""
+            if prev_event.url == event.url and prev_sel and prev_sel == curr_sel:
+                coalesced[-1] = (event, burst_start_ts)
+                continue
+        coalesced.append((event, event.ts))
+    return coalesced
+
+
 def align_trace_and_transcript(
     trace: Trace,
     segments: Sequence[TranscriptSegment],
     *,
     window_before: float = DEFAULT_WINDOW_BEFORE,
     window_after: float = DEFAULT_WINDOW_AFTER,
+    coalesce_fills: bool = True,
 ) -> AlignedTrace:
     """Attach spoken TranscriptSegments within [-window_before, +window_after] of each event."""
     if window_before < 0 or window_after < 0:
@@ -75,10 +96,17 @@ def align_trace_and_transcript(
         seg.text.strip() for seg in ordered_segments if seg.text.strip()
     )
 
+    event_pairs = (
+        _coalesce_consecutive_fills(trace.events)
+        if coalesce_fills
+        else [(ev, ev.ts) for ev in trace.events]
+    )
+
     steps: list[AlignedStep] = []
-    for idx, event in enumerate(trace.events, start=1):
+    for idx, (event, burst_start_ts) in enumerate(event_pairs, start=1):
+        start_offset = burst_start_ts - anchor_ts
         offset = event.ts - anchor_ts
-        win_start = offset - window_before
+        win_start = start_offset - window_before
         win_end = offset + window_after
 
         matched = [

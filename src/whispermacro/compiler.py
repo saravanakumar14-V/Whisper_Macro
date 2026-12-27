@@ -41,7 +41,7 @@ _SYSTEM_PROMPT = """You are WhisperMacro's local workflow compiler.
 Convert the aligned browser trace JSON into a standalone Python macro module.
 
 CRITICAL OUTPUT FORMAT:
-Start your very first character with ```python and end with ```.
+Keep reasoning concise and brief. Start your final output with ```python and end with ```.
 Do NOT write any explanation, analysis, summary, or prose before or after the code block.
 
 Strict rules:
@@ -347,13 +347,14 @@ def compile_macro_source(
         except MacroValidationError as exc:
             last_error = exc
             if attempt + 1 < attempts:
-                messages.append({"role": "assistant", "content": raw_content})
+                if raw_content.strip():
+                    messages.append({"role": "assistant", "content": raw_content})
                 messages.append(
                     {
                         "role": "user",
                         "content": (
                             f"Your previous output failed validation: {exc}\n"
-                            "Fix every issue and return ONLY valid Python code."
+                            "Keep thinking very brief and return ONLY valid Python code inside ```python ... ```."
                         ),
                     }
                 )
