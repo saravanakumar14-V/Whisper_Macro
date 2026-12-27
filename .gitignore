@@ -1,6 +1,45 @@
-﻿.venv/
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+pip-wheel-metadata/
+wheels/
+
+# Testing & linting caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# WhisperMacro runtime outputs & local artifacts
 recordings/
 macros/
-__pycache__/
-.pytest_cache/
-*.egg-info/
+*.wav
+!tests/fixtures/*.wav
+*.tmp
+
+# Local secrets & environment variables
+.env
+.env.*
+!.env.example
+
+# IDE / OS metadata
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

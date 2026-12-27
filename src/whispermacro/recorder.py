@@ -685,6 +685,11 @@ class BrowserRecorder:
             self._close_browser_resources()
 
         save_trace_json(self.build_trace(), self.trace_path)
+        stale_transcript = self.recording_dir / "transcript.json"
+        try:
+            stale_transcript.unlink(missing_ok=True)
+        except OSError:
+            pass
         return self.trace_path, saved_audio
 
     def _close_browser_resources(self) -> None:

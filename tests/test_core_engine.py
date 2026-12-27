@@ -32,7 +32,13 @@ from whispermacro.healer import (
 )
 from whispermacro.runtime import MacroRuntime, load_and_run_macro
 from whispermacro.schema import REDACTED_VALUE, Trace, TraceEvent
-from whispermacro.transcriber import TranscriptSegment, load_transcript_json, transcribe_audio
+from whispermacro.recorder import BrowserRecorder
+from whispermacro.transcriber import (
+    TranscriptSegment,
+    load_transcript_json,
+    normalize_audio_peak,
+    transcribe_audio,
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 PORTAL_V1 = FIXTURES_DIR / "mock_portal_v1.html"
@@ -132,6 +138,149 @@ def test_transcriber_caches_and_cleans_up_model(tmp_path: Path) -> None:
     )
     assert len(calls) == 2
     assert recomputed == segments
+
+
+def test_transcriber_invalidates_cache_on_audio_or_model_change(tmp_path: Path) -> None:
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"audio-v1")
+    cache_path = tmp_path / "transcript.json"
+    calls: list[str] = []
+
+    class _FakeSeg:
+        def __init__(self, text: str) -> None:
+            self.start = 0.0
+            self.end = 1.0
+            self.text = text
+
+    class _FakeModel:
+        def __init__(self, model_name: str, *, device: str, compute_type: str) -> None:  # noqa: ARG002
+            calls.append(model_name)
+
+        def transcribe(self, _audio: Any, **_kwargs: Any):
+            return [_FakeSeg(f"run-{len(calls)}")], None
+
+    s1 = transcribe_audio(audio_path, cache_path=cache_path, model_factory=_FakeModel)
+    assert len(calls) == 1
+    meta = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert meta["audio_size"] == audio_path.stat().st_size
+    assert meta["audio_mtime_ns"] == audio_path.stat().st_mtime_ns
+
+    # Same audio + same model -> cache hit
+    s2 = transcribe_audio(audio_path, cache_path=cache_path, model_factory=_FakeModel)
+    assert len(calls) == 1
+    assert s2 == s1
+
+    # Different model -> invalidates cache
+    transcribe_audio(
+        audio_path, cache_path=cache_path, model_name="small.en", model_factory=_FakeModel
+    )
+    assert len(calls) == 2
+
+    # Changed audio.wav -> invalidates cache automatically
+    audio_path.write_bytes(b"audio-v2-different-length")
+    transcribe_audio(
+        audio_path, cache_path=cache_path, model_name="small.en", model_factory=_FakeModel
+    )
+    assert len(calls) == 3
+
+    # BrowserRecorder.stop() removes any stale transcript.json in recording_dir
+    rec_dir = tmp_path / "rec_clean"
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    stale = rec_dir / "transcript.json"
+    stale.write_text('{"segments": []}', encoding="utf-8")
+    recorder = BrowserRecorder(name="rec_clean", output_dir=tmp_path, headless=True)
+    recorder.stop()
+    assert not stale.exists()
+
+
+def test_transcriber_peak_normalizes_quiet_audio(tmp_path: Path) -> None:
+    import numpy as np
+    from scipy.io import wavfile
+
+    # Quiet (0.05 peak) -> gain=14.0x (< 25.0x cap) -> boosted to 0.7
+    quiet = np.array([0.0, 0.05, -0.05], dtype=np.float32)
+    norm_quiet = normalize_audio_peak(quiet)
+    assert norm_quiet.dtype == np.float32
+    assert float(np.max(np.abs(norm_quiet))) == pytest.approx(0.7, abs=1e-4)
+
+    # Very quiet (0.005 peak) -> gain capped at 25.0x -> 0.125
+    very_quiet = np.array([0.0, 0.005, -0.005], dtype=np.float32)
+    norm_capped = normalize_audio_peak(very_quiet)
+    assert float(np.max(np.abs(norm_capped))) == pytest.approx(0.125, abs=1e-4)
+
+    # Below 0.002 silence floor -> untouched
+    silent = np.array([0.0, 0.0005, -0.0005], dtype=np.float32)
+    norm_silent = normalize_audio_peak(silent)
+    assert float(np.max(np.abs(norm_silent))) == pytest.approx(0.0005, abs=1e-6)
+
+    # Already loud (0.8 peak) -> untouched
+    loud = np.array([0.0, 0.8, -0.8], dtype=np.float32)
+    norm_loud = normalize_audio_peak(loud)
+    assert float(np.max(np.abs(norm_loud))) == pytest.approx(0.8, abs=1e-6)
+
+    # Real quiet int16 WAV -> passed to transcribe as float32 with condition_on_previous_text=False
+    wav_path = tmp_path / "quiet.wav"
+    samples = (np.sin(np.linspace(0, 20, 1600)) * 1638).astype(np.int16)  # ~0.05 peak
+    wavfile.write(str(wav_path), 16_000, samples)
+    seen_kwargs: dict[str, Any] = {}
+    seen_audio: list[Any] = []
+
+    class _FakeModel:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def transcribe(self, audio: Any, **kwargs: Any):
+            seen_audio.append(audio)
+            seen_kwargs.update(kwargs)
+            return [], None
+
+    transcribe_audio(wav_path, model_factory=_FakeModel)
+    assert isinstance(seen_audio[0], np.ndarray)
+    assert seen_audio[0].dtype == np.float32
+    assert float(np.max(np.abs(seen_audio[0]))) == pytest.approx(0.7, abs=1e-2)
+    assert seen_kwargs["vad_filter"] is True
+    assert seen_kwargs["condition_on_previous_text"] is False
+
+
+def test_compiler_rejects_and_retries_omitted_step_ids() -> None:
+    aligned = align_trace_and_transcript(
+        _make_sample_trace(),
+        [TranscriptSegment(start=3.2, end=4.8, text="enter today's date")],
+    )
+    incomplete_macro = (
+        "```python\n"
+        "from whispermacro.runtime import MacroRuntime\n"
+        "def run_macro(wm: MacroRuntime) -> None:\n"
+        "    wm.navigate(url='https://portal.local/', step_id='step_1')\n"
+        "    wm.fill(selector='[data-testid=\"date-input\"]', value='2026-12-27', intent='date', step_id='step_2')\n"
+        "    wm.click(selector='[data-testid=\"submit-btn\"]', intent='submit', step_id='step_4')\n"
+        "```\n"
+    )
+    complete_macro = (
+        "```python\n"
+        "import os\n"
+        "from whispermacro.runtime import MacroRuntime\n"
+        "def run_macro(wm: MacroRuntime) -> None:\n"
+        "    wm.navigate(url='https://portal.local/', step_id='step_1')\n"
+        "    wm.fill(selector='[data-testid=\"date-input\"]', value='2026-12-27', intent='date', step_id='step_2')\n"
+        "    wm.fill(selector='[data-testid=\"password-input\"]', value=os.environ['WM_SECRET_STEP_3'], intent='pw', step_id='step_3', is_secret=True)\n"
+        "    wm.click(selector='[data-testid=\"submit-btn\"]', intent='submit', step_id='step_4')\n"
+        "```\n"
+    )
+    requests_seen: list[dict[str, Any]] = []
+    drafts = [incomplete_macro, complete_macro]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        requests_seen.append(body)
+        return httpx.Response(
+            200, json={"message": {"content": drafts[len(requests_seen) - 1]}}
+        )
+
+    code = compile_macro_source(aligned, transport=httpx.MockTransport(handler))
+    assert len(requests_seen) == 2
+    assert "omitted recorded steps: ['step_3']" in requests_seen[1]["messages"][-1]["content"]
+    assert "step_3" in code
 
 
 def test_aligner_merges_audio_offset_and_narration() -> None:

@@ -14,15 +14,17 @@ SCHEMA_VERSION = 1
 REDACTED_VALUE = "[REDACTED]"
 
 EventKind = Literal["click", "fill", "change", "keypress", "navigate"]
+EventTarget = Literal["browser", "desktop"]
 VALID_EVENT_KINDS: frozenset[str] = frozenset(
     {"click", "fill", "change", "keypress", "navigate"}
 )
+VALID_EVENT_TARGETS: frozenset[str] = frozenset({"browser", "desktop"})
 ALLOWED_KEYPRESS_KEYS: frozenset[str] = frozenset({"Enter", "Tab", "Escape"})
 
 
 @dataclass(slots=True)
 class TraceEvent:
-    """A single recorded browser interaction or navigation event."""
+    """A single recorded browser or desktop interaction event."""
 
     ts: float
     kind: EventKind
@@ -30,6 +32,8 @@ class TraceEvent:
     selector_candidates: list[str]
     element_text: str
     value: str | None = None
+    target: EventTarget = "browser"
+    window_title: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this event to a plain JSON-compatible dictionary."""
@@ -40,11 +44,13 @@ class TraceEvent:
             "selector_candidates": list(self.selector_candidates),
             "element_text": self.element_text,
             "value": self.value,
+            "target": self.target,
+            "window_title": self.window_title,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TraceEvent:
-        """Deserialize and validate a TraceEvent from a mapping."""
+        """Deserialize and validate a TraceEvent from a mapping (v1 compatible)."""
         if not isinstance(data, Mapping):
             raise ValueError(f"TraceEvent must be a mapping, got {type(data).__name__}")
 
@@ -83,6 +89,16 @@ class TraceEvent:
                 f"TraceEvent.value must be a str or None, got {type(value).__name__}"
             )
 
+        target = data.get("target", "browser")
+        if not isinstance(target, str) or target not in VALID_EVENT_TARGETS:
+            raise ValueError(f"Invalid TraceEvent.target: {target!r}")
+
+        window_title = data.get("window_title")
+        if window_title is not None and not isinstance(window_title, str):
+            raise ValueError(
+                f"TraceEvent.window_title must be a str or None, got {type(window_title).__name__}"
+            )
+
         return cls(
             ts=float(ts),
             kind=kind,  # type: ignore[arg-type]
@@ -90,6 +106,8 @@ class TraceEvent:
             selector_candidates=list(raw_selectors),
             element_text=element_text,
             value=value,
+            target=target,  # type: ignore[arg-type]
+            window_title=window_title,
         )
 
 

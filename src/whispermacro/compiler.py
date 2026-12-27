@@ -6,6 +6,7 @@ import ast
 import json
 import re
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -57,9 +58,13 @@ Strict rules:
    - `wm.click(selector="...", intent="...", step_id="step_3")`
    - `wm.select_or_change(selector="...", value=..., intent="...", step_id="step_4")`
    - `wm.keypress(key="...", intent="...", step_id="step_5")`
+   For `event.target == "desktop"` (Windows UIA events), call:
+   - `wm.desktop_click(selector="uia:...", intent="...", step_id="step_N")`
+   - `wm.desktop_type(selector="uia:...", value=..., intent="...", step_id="step_N")`
+   - `wm.desktop_hotkey(keys="ctrl+c", intent="...", step_id="step_N")`
 5. Use the first entry of `event.selector_candidates` as `selector`.
 6. Each `event.value` is only a sample captured during the demo. Whenever `narration` requests a dynamic value (e.g. "today's date"), replace the sample string with Python code (e.g. `date.today().isoformat()`).
-7. For any event whose value is `"[REDACTED]"`, NEVER hardcode a secret; use `os.environ["WM_SECRET_<STEP_ID_UPPER>"]` (e.g. `step_3` -> `os.environ["WM_SECRET_STEP_3"]`).
+7. For any event whose value is `"[REDACTED]"`, NEVER hardcode a secret; use `os.environ["WM_SECRET_<STEP_ID_UPPER>"]` AND pass `is_secret=True` (e.g. `step_3` -> `value=os.environ["WM_SECRET_STEP_3"], is_secret=True`).
 8. Never use `eval`, `exec`, `compile`, `__import__`, `os.system`, or `subprocess`.
 
 Example output:
@@ -82,6 +87,7 @@ def run_macro(wm: MacroRuntime) -> None:
         value=os.environ["WM_SECRET_STEP_3"],
         intent="enter password",
         step_id="step_3",
+        is_secret=True,
     )
     wm.click(
         selector='[data-testid="submit"]',
@@ -171,7 +177,10 @@ class _MacroSafetyVisitor(ast.NodeVisitor):
 
 
 def validate_generated_macro(
-    source: str, *, require_entrypoint: bool = True
+    source: str,
+    *,
+    require_entrypoint: bool = True,
+    expected_step_ids: Sequence[str] | None = None,
 ) -> ast.Module:
     """Parse and safety-validate generated Python macro source code."""
     if not source.strip():
@@ -187,19 +196,40 @@ def validate_generated_macro(
     visitor = _MacroSafetyVisitor()
     visitor.visit(tree)
 
-    if require_entrypoint:
-        has_run_macro = any(
-            isinstance(node, ast.FunctionDef) and node.name == "run_macro"
+    run_macro_node: ast.FunctionDef | None = next(
+        (
+            node
             for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "run_macro"
+        ),
+        None,
+    )
+    if require_entrypoint and run_macro_node is None:
+        visitor.violations.append(
+            "Missing required top-level function 'def run_macro(wm: MacroRuntime) -> None:'"
         )
-        if not has_run_macro:
-            visitor.violations.append(
-                "Missing required top-level function 'def run_macro(wm: MacroRuntime) -> None:'"
-            )
 
     if visitor.violations:
         joined = "; ".join(visitor.violations)
         raise MacroValidationError(f"Macro validation failed: {joined}")
+
+    if expected_step_ids and run_macro_node is not None:
+        found_step_ids: set[str] = set()
+        for node in ast.walk(run_macro_node):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if (
+                    kw.arg == "step_id"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    found_step_ids.add(kw.value.value)
+        missing = [sid for sid in expected_step_ids if sid not in found_step_ids]
+        if missing:
+            raise MacroValidationError(
+                f"Generated macro omitted recorded steps: {missing}"
+            )
 
     return tree
 
@@ -341,8 +371,11 @@ def compile_macro_source(
             transport=transport,
         )
         code = extract_python_code(raw_content)
+        expected_ids = [step.step_id for step in aligned.steps]
         try:
-            validate_generated_macro(code, require_entrypoint=True)
+            validate_generated_macro(
+                code, require_entrypoint=True, expected_step_ids=expected_ids
+            )
             return code
         except MacroValidationError as exc:
             last_error = exc
