@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Mock Portal v1</title>
+</head>
+<body>
+  <main class="portal-shell">
+    <h1>Order Portal</h1>
+    <form id="order-form">
+      <div class="field-row">
+        <label for="full-name">Customer Name</label>
+        <input
+          id="full-name"
+          name="customer_name"
+          type="text"
+          data-testid="name-input"
+          aria-label="Customer Name"
+        >
+      </div>
+      <div class="actions">
+        <button
+          id="submit-btn"
+          class="btn btn-primary"
+          type="submit"
+          data-testid="submit-btn"
+        >Submit Order</button>
+      </div>
+    </form>
+    <p id="order-status" data-testid="order-status" role="status"></p>
+  </main>
+
+  <script>
+    document.getElementById("order-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const name = document.getElementById("full-name").value;
+      document.getElementById("order-status").textContent = "Order Submitted: " + name;
+    });
+  </script>
+</body>
+</html>

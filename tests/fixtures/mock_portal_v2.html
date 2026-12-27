@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Mock Portal v2</title>
+</head>
+<body>
+  <div class="redesigned-layout">
+    <header>
+      <h1>Order Portal (Redesigned)</h1>
+    </header>
+    <section class="card">
+      <form id="order-form-v2">
+        <div class="input-group">
+          <label for="full-name">Customer Name</label>
+          <input
+            id="full-name"
+            name="customer_name"
+            type="text"
+            data-testid="name-input"
+            aria-label="Customer Name"
+          >
+        </div>
+        <footer class="sticky-footer">
+          <div class="cta-wrapper">
+            <button
+              id="confirm-order-cta-v2"
+              class="cta-v2 solid-accent"
+              type="submit"
+              data-testid="confirm-order-cta"
+              aria-label="Confirm Order"
+            >Confirm Order</button>
+          </div>
+        </footer>
+      </form>
+      <p id="order-status" data-testid="order-status" role="status"></p>
+    </section>
+  </div>
+
+  <script>
+    document.getElementById("order-form-v2").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const name = document.getElementById("full-name").value;
+      document.getElementById("order-status").textContent = "Order Submitted: " + name;
+    });
+  </script>
+</body>
+</html>
