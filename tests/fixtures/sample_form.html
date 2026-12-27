@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WhisperMacro Sample Form</title>
+</head>
+<body>
+  <main>
+    <h1>Sign In</h1>
+    <form id="login-form">
+      <div>
+        <label for="username">Username</label>
+        <input
+          id="username"
+          name="username"
+          type="text"
+          data-testid="username-input"
+          aria-label="Username"
+        >
+      </div>
+      <div>
+        <label for="password">Password</label>
+        <input
+          id="password"
+          name="password"
+          type="password"
+          data-testid="password-input"
+          aria-label="Password"
+          autocomplete="current-password"
+        >
+      </div>
+      <button id="submit-btn" type="submit" data-testid="submit-button">Sign in</button>
+    </form>
+    <p id="status" role="status"></p>
+  </main>
+
+  <script>
+    document.getElementById("login-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      document.getElementById("status").textContent = "Submitted";
+    });
+  </script>
+</body>
+</html>
